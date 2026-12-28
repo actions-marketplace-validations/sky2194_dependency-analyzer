@@ -9,6 +9,8 @@ import logging
 import copy
 import json
 import time
+import hmac
+import re
 
 # Ensure backend directory is in Python path for local imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -52,7 +54,7 @@ def _init_db():
 
 _init_db()
 
-# ── Hourly sync scheduler ──────────────────────────────────────────────────
+# ── Daily sync scheduler ──────────────────────────────────────────────────
 def _start_scheduler():
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
@@ -60,7 +62,7 @@ def _start_scheduler():
         from sync.epss_kev_sync import sync_epss, sync_kev
 
         scheduler = BackgroundScheduler()
-        # OSV delta: every 5 minutes — only fetches records changed since last sync
+        # OSV delta: daily — only fetches records changed since last sync
         scheduler.add_job(sync_all,  'interval', hours=24, id='osv_sync',  replace_existing=True)
         # EPSS + KEV: daily
         scheduler.add_job(sync_epss, 'interval', hours=24, id='epss_sync', replace_existing=True)
@@ -70,7 +72,7 @@ def _start_scheduler():
         scheduler.add_job(purge_expired_resolver_cache,  'interval', hours=24, id='resolver_cache_purge', replace_existing=True)
         scheduler.add_job(purge_expired_scan_snapshots, 'interval', hours=24, id='scan_snapshot_purge',  replace_existing=True)
         scheduler.start()
-        log.info("Sync scheduler started (OSV hourly, EPSS/KEV daily)")
+        log.info("Sync scheduler started (OSV, EPSS, KEV daily)")
     except Exception as e:
         log.warning(f"Scheduler not started: {e}")
 
@@ -87,6 +89,13 @@ def parse_allowed_origins():
 
 ALLOWED_ORIGINS = parse_allowed_origins()
 ALLOW_VERCEL_PREVIEWS = os.environ.get('ALLOW_VERCEL_PREVIEWS', 'true').lower() == 'true'
+# Only this project's preview deployments, e.g.
+#   https://dependency-analyzer-git-<branch>-sky2194s-projects.vercel.app
+#   https://dependency-analyzer-<hash>-sky2194s-projects.vercel.app
+VERCEL_PREVIEW_RE = re.compile(os.environ.get(
+    'VERCEL_PREVIEW_PATTERN',
+    r'^https://dependency-analyzer-[a-z0-9-]+-sky2194s-projects\.vercel\.app$'
+))
 CORS(app, origins=ALLOWED_ORIGINS, allow_headers=['Content-Type'], methods=['GET', 'POST', 'OPTIONS'])
 
 MAX_CONTENT_SIZE = 512 * 1024
@@ -128,6 +137,7 @@ class RateLimiter:
                 return True, None
         else:
             # In-memory fallback
+            self._prune(now)
             self._store[client_id] = [t for t in self._store[client_id] if now - t < RATE_WINDOW]
             if len(self._store[client_id]) >= RATE_LIMIT:
                 retry = int(RATE_WINDOW - (now - self._store[client_id][0]))
@@ -135,10 +145,28 @@ class RateLimiter:
             self._store[client_id].append(now)
             return True, None
 
+    def _prune(self, now):
+        """Drop clients with no requests in the current window so the store
+        can't grow without bound. Runs at most once per window."""
+        if now - getattr(self, '_last_prune', 0) < RATE_WINDOW:
+            return
+        self._last_prune = now
+        for key in [k for k, ts in self._store.items() if not ts or now - ts[-1] >= RATE_WINDOW]:
+            del self._store[key]
+
 _rate_limiter = RateLimiter(use_redis=os.environ.get('USE_REDIS_RATE_LIMIT', 'false').lower() == 'true')
 
+# Number of reverse proxies in front of gunicorn that append to X-Forwarded-For
+# (nginx = 1). Entries before those are client-supplied and can be spoofed, so
+# the client is the entry added by the outermost trusted proxy.
+TRUSTED_PROXY_COUNT = int(os.environ.get('TRUSTED_PROXY_COUNT', '1'))
+
 def get_client_id():
-    return request.headers.get('X-Forwarded-For', request.remote_addr)
+    xff = request.headers.get('X-Forwarded-For', '')
+    hops = [h.strip() for h in xff.split(',') if h.strip()]
+    if TRUSTED_PROXY_COUNT > 0 and len(hops) >= TRUSTED_PROXY_COUNT:
+        return hops[-TRUSTED_PROXY_COUNT]
+    return request.remote_addr or 'unknown'
 
 def is_origin_allowed(origin):
     if not origin:
@@ -146,7 +174,7 @@ def is_origin_allowed(origin):
     origin = origin.rstrip('/')
     if '*' in ALLOWED_ORIGINS or origin in ALLOWED_ORIGINS:
         return True
-    return ALLOW_VERCEL_PREVIEWS and origin.startswith('https://') and origin.endswith('.vercel.app')
+    return ALLOW_VERCEL_PREVIEWS and bool(VERCEL_PREVIEW_RE.match(origin))
 
 def rate_limited(f):
     @wraps(f)
@@ -720,36 +748,81 @@ def export_csv():
     return Response(csv_data, mimetype='text/csv',
         headers={'Content-Disposition': f'attachment; filename=sca-report-{data.get("project_name","report")}.csv'})
 
+# Health is polled every 30–60s by every open browser tab. Querying the DB on
+# each poll keeps Neon's compute from ever auto-suspending and burns the
+# monthly CU-hour allowance. Sync times change at most daily, so cache them.
+_HEALTH_DB_TTL = int(os.environ.get('HEALTH_DB_TTL', '1800'))         # cache success 30 min
+_HEALTH_DB_FAIL_TTL = int(os.environ.get('HEALTH_DB_FAIL_TTL', '60'))  # cache failure 60 s
+_health_db_cache = {'ts': 0.0, 'ttl': 0, 'value': (None, None, None, False)}
+
+def _health_db_status():
+    from db import last_sync_time
+    now = time.monotonic()
+    if _health_db_cache['ts'] and now - _health_db_cache['ts'] < _health_db_cache['ttl']:
+        return _health_db_cache['value']
+    try:
+        osv = (last_sync_time('OSV_npm') or last_sync_time('OSV_pypi')
+               or last_sync_time('OSV_maven') or None)
+        value, ttl = (osv, last_sync_time('EPSS') or None, last_sync_time('KEV') or None, True), _HEALTH_DB_TTL
+    except Exception:
+        # Short TTL so a recovered DB shows as connected again quickly.
+        value, ttl = (None, None, None, False), _HEALTH_DB_FAIL_TTL
+    _health_db_cache.update(ts=now, ttl=ttl, value=value)
+    return value
+
+_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
+
+def _detect_commit(repo_root=None):
+    """Git commit this process is running, so CI can tell when a deploy is live.
+    GIT_COMMIT wins if set; otherwise read .git directly. This avoids running the
+    git binary, which can fail under systemd (PATH, repo ownership, no HOME)."""
+    sha = os.environ.get('GIT_COMMIT', '').strip()
+    if sha:
+        return sha
+    if repo_root is None:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    git_dir = os.path.join(repo_root, '.git')
+    try:
+        with open(os.path.join(git_dir, 'HEAD')) as f:
+            head = f.read().strip()
+        if not head.startswith('ref: '):
+            return head if _SHA_RE.match(head) else None   # detached HEAD
+        ref = head[5:]
+        ref_file = os.path.join(git_dir, *ref.split('/'))
+        if os.path.exists(ref_file):
+            with open(ref_file) as f:
+                sha = f.read().strip()
+            return sha if _SHA_RE.match(sha) else None
+        # Ref may only exist in packed-refs (e.g. after `git gc`)
+        with open(os.path.join(git_dir, 'packed-refs')) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == ref and _SHA_RE.match(parts[0]):
+                    return parts[0]
+    except Exception:
+        pass
+    return None
+
+# Read once at startup: a deploy restarts the process, which picks up the new commit.
+DEPLOYED_COMMIT = _detect_commit()
+
 @app.route('/api/health', methods=['GET'])
 def health():
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
 
-    # Real DB sync times — powering the freshness indicator in the frontend
-    try:
-        from db import last_sync_time
-        osv_synced_at = (
-            last_sync_time('OSV_npm') or
-            last_sync_time('OSV_pypi') or
-            last_sync_time('OSV_maven') or
-            None
-        )
-        epss_synced_at = last_sync_time('EPSS') or None
-        kev_synced_at  = last_sync_time('KEV')  or None
-        db_ok = True
-    except Exception:
-        osv_synced_at  = None
-        epss_synced_at = None
-        kev_synced_at  = None
-        db_ok = False
+    osv_synced_at, epss_synced_at, kev_synced_at, db_ok = _health_db_status()
 
     # Internal token allows frontend/monitoring to see full details
     # Public callers get minimal response only
-    internal = request.headers.get('X-Internal-Token') == os.environ.get('INTERNAL_TOKEN', '')
+    expected = os.environ.get('INTERNAL_TOKEN', '')
+    provided = request.headers.get('X-Internal-Token', '')
+    internal = bool(expected) and hmac.compare_digest(provided.encode(), expected.encode())
 
     public = {
         'status': 'ok',
         'version': '1.0.0',
+        'commit': DEPLOYED_COMMIT,
         'osv_synced_at': osv_synced_at,
         'db_connected':  db_ok,
     }
